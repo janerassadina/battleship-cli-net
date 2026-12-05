@@ -2,7 +2,8 @@
 """Battleship client.
 
 Usage: python3 client.py -i server.smith.edu -p 8080
-Type "quit" (or press Ctrl+C) to leave.
+Type "quit" to forfeit. Ctrl+C drops the connection: run the client
+again with the same player name within 60 seconds to rejoin.
 """
 
 import argparse
@@ -119,6 +120,8 @@ class Client:
         self.sunk = []  # enemy ships I have sunk
         self.lines = queue.Queue()  # lines typed while a prompt is open
         self.prompting = False
+        self.awaiting = False  # a MOVE was sent and its update is pending
+        self.placed = False  # my fleet was sent this session
         threading.Thread(target=self.read_keyboard, daemon=True).start()
 
     def send(self, msg_type, **fields):
@@ -194,7 +197,15 @@ class Client:
                 self.place_ships()
             elif kind == "STATE_UPDATE":
                 self.on_update(msg)
+            elif kind == "PLAYER_STATUS":
+                print(
+                    f"\n{msg['player']} lost their connection. Holding the "
+                    f"game for up to {msg['grace_seconds']} seconds..."
+                )
+            elif kind == "STATE_RESUME":
+                self.on_resume(msg)
             elif kind == "ERROR":
+                self.awaiting = False
                 print(
                     f"\n[Server error] {msg['error_code']}: {msg['message']}"
                 )
@@ -208,7 +219,40 @@ class Client:
                 self.game_over(msg)
                 return 0
 
+    def on_resume(self, msg):
+        """Rebuild the boards from the server's snapshot after a rejoin."""
+        self.foe, self.active = msg["opponent_id"], msg["active_player"]
+        if msg["my_fleet"]:
+            self.mine = {tuple(c) for s in msg["my_fleet"] for c in s["cells"]}
+        mark = {"MISS": "o", "HIT": "X", "SUNK": "X"}
+        self.shots = {
+            (s["row"], s["col"]): mark[s["result"]] for s in msg["my_shots"]
+        }
+        self.incoming = {
+            (s["row"], s["col"]): mark[s["result"]]
+            for s in msg["opponent_shots"]
+        }
+        self.sunk = msg["stats"][self.alias]["ships_sunk"]
+        text = (
+            "Welcome back! Your game was restored."
+            if msg["reconnected_player"] == self.alias
+            else f"{msg['reconnected_player']} is back. The game continues."
+        )
+        if msg["phase"] == "SHIP_PLACEMENT":
+            self.phase = "PLACEMENT"
+            print(f"\n{text}")
+            if not msg["my_fleet"] and not self.placed:
+                self.place_ships()
+            return
+        self.phase = "PLAYING"
+        self.show([text])
+        if self.active == self.alias and not self.awaiting:
+            self.take_turn()
+        else:
+            print(f"Waiting for {self.active}'s move...")
+
     def on_update(self, msg):
+        self.awaiting = False
         shooter, self.active, self.phase = (
             self.active,
             msg["active_player"],
@@ -277,6 +321,7 @@ class Client:
                 break
             print("  Invalid cell, or already fired there (use A-J, 1-10).")
         self.send("MOVE", payload={"row": cell[0], "col": cell[1]})
+        self.awaiting = True
 
     def place_ships(self):
         self.phase = "PLACEMENT"
@@ -292,6 +337,7 @@ class Client:
         else:
             ships = self.place_manually()
         self.send("PLACE_SHIPS", payload={"ships": ships})
+        self.placed = True
         print("Fleet ready. Waiting for your opponent to place their ships...")
 
     def place_manually(self):
@@ -300,7 +346,7 @@ class Client:
             while True:
                 print("\n" + "\n".join(grid_lines(self.own_char)))
                 parts = self.ask(
-                    f"Place {name} ({size}): start cell and H/V (Horizontal/Vertical), e.g. B3 H: "
+                    f"Place {name} ({size}): start cell and H/V, e.g. B3 H: "
                 ).split()
                 start = parse_cell(parts[0]) if len(parts) == 2 else None
                 if not start or parts[1].upper() not in ("H", "V"):
@@ -377,13 +423,19 @@ def main():
         client = Client(sock)
         client.alias = client.ask("Enter your player name: ") or "Player"
         return client.run()
-    except (QuitGame, KeyboardInterrupt):
+    except QuitGame:  # typed "quit": leave on purpose (opponent wins)
         print("\nLeaving the game...")
         if client and client.alias:
             try:
                 client.send("DISCONNECT", reason="QUIT")
             except OSError:
                 pass
+        return 0
+    except KeyboardInterrupt:  # Ctrl+C: drop abruptly so you can rejoin
+        sock.setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )  # close() now sends a TCP RST, like a crashed client
+        print("\nConnection dropped (Ctrl+C). Run again to rejoin.")
         return 0
     except (
         OSError,
