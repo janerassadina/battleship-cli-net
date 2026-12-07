@@ -14,6 +14,8 @@ import time
 
 log = logging.getLogger("server")
 
+GRACE_SECONDS = 60  # how long a dropped player's seat is held
+
 # ---- Protocol: 4-byte big-endian length prefix + UTF-8 JSON ----------------
 
 
@@ -131,6 +133,10 @@ class Player:
         self.sock, self.alias, self.fleet = sock, None, None
         self.guesses, self.gone = set(), False
         self.stats = {"shots": 0, "hits": 0, "ships_sunk": []}
+        self.ships = None  # fleet as placed (kept for STATE_RESUME)
+        self.shot_log = []  # my shots: {"row", "col", "result"}
+        self.away = False  # True while TEMPORARILY_DISCONNECTED
+        self.timer = None  # grace-period timer while away
 
 
 class Game:
@@ -178,6 +184,8 @@ class Server:
                 ):
                     player = Player(conn)
                     game.players.append(player)
+                elif any(p.away for p in game.players):
+                    player = Player(conn)  # maybe a returning player (rejoin)
             if (
                 player
             ):  # worker thread per client; main thread goes back to accept()
@@ -200,25 +208,27 @@ class Server:
 
     def client_loop(self, game, player):
         """Read messages outside the lock, handle each one inside it."""
+        why = "connection closed (EOF)"
         try:
             while True:
                 try:
                     msg = recv_message(player.sock)
                 except ValueError:
                     msg = {}  # bad JSON: handle() replies MALFORMED_MESSAGE
-                except OSError:  # connection reset, broken pipe, timeout
+                except OSError as exc:  # reset, broken pipe, timeout
+                    why = type(exc).__name__
                     break
                 if msg is None:  # 0-byte read = EOF
                     break
                 with self.lock:
                     self.handle(game, player, msg)
-                    done = game.over or player.gone
+                    done = game.over or player.gone or player.away
                 self.drop_failed(game)
                 if done:
                     break
         finally:
             with self.lock:
-                self.leave(game, player)
+                self.drop(game, player, why)  # hold the game for a rejoin
             self.drop_failed(game)
             player.sock.close()
 
@@ -226,7 +236,7 @@ class Server:
 
     def send(self, game, player, msg):
         """A failed send is noted and handled after the lock is released."""
-        if player.gone:
+        if player.gone or player.away:
             return
         try:
             send_message(player.sock, msg)
@@ -254,7 +264,7 @@ class Server:
             with self.lock:
                 if not game.failed:
                     return
-                self.leave(game, game.failed.pop(0))
+                self.drop(game, game.failed.pop(0), "send failed")
 
     def handle(self, game, player, msg):
         if game.over or player.gone:
@@ -281,6 +291,9 @@ class Server:
     def connect(self, game, player, alias):
         if player.alias is not None:
             self.error(game, player, "MALFORMED_MESSAGE", "already connected")
+            return
+        if player not in game.players:  # a new connection claiming a seat
+            self.rejoin(game, player, alias)
             return
         if not alias or any(p.alias == alias for p in game.players):
             self.error(
@@ -329,6 +342,7 @@ class Server:
             self.error(game, player, "INVALID_COORDINATES", problem)
             return
         player.fleet = Fleet(ships)
+        player.ships = ships
         if all(p.fleet for p in game.players):
             game.active = 0
             game.go("PLAYER_TURN", "both fleets placed")
@@ -371,6 +385,7 @@ class Server:
         if sunk:
             player.stats["ships_sunk"].append(sunk)
         cell = {"row": row, "col": col}
+        player.shot_log.append({"row": row, "col": col, "result": result})
 
         if foe.fleet.all_sunk():
             if (
@@ -406,6 +421,9 @@ class Server:
         """Send GAME_OVER with both players' stats, then open a fresh lobby."""
         game.go("GAME_OVER", f"{outcome}: {reason}")
         game.over = True
+        for p in game.players:
+            if p.timer:
+                p.timer.cancel()
         msg = make_message(
             "GAME_OVER",
             outcome=outcome,
@@ -420,11 +438,13 @@ class Server:
         log.info("FSM CLEANUP -> WAITING_FOR_PLAYERS (new lobby)")
 
     def leave(self, game, player):
-        """Player quit (DISCONNECT), hit EOF, or the connection dropped."""
+        """Player quit on purpose (DISCONNECT): opponent wins by forfeit."""
         if player.gone:
             return
-        player.gone = True
-        if game.over:
+        player.gone, player.away = True, False
+        if player.timer:
+            player.timer.cancel()
+        if game.over or player not in game.players:
             return
         if game.state == "WAITING_FOR_PLAYERS":
             game.players.remove(player)
@@ -432,6 +452,98 @@ class Server:
             self.finish(
                 game, "FORFEIT", game.other(player), "OPPONENT_DISCONNECTED"
             )
+
+    def drop(self, game, player, why):
+        """Connection lost without a DISCONNECT: hold the game for a while."""
+        if player.gone or player.away or game.over:
+            return
+        if player not in game.players:  # e.g. a rejected rejoin attempt
+            return
+        if game.state == "WAITING_FOR_PLAYERS":  # still in the lobby
+            player.gone = True
+            game.players.remove(player)
+            return
+        player.away = True
+        log.info(
+            "PLAYER %s: CONNECTED -> TEMPORARILY_DISCONNECTED (%s). "
+            "Game state kept for %d seconds.",
+            player.alias,
+            why,
+            GRACE_SECONDS,
+        )
+        self.send(
+            game,
+            game.other(player),
+            make_message(
+                "PLAYER_STATUS",
+                player=player.alias,
+                status="TEMPORARILY_DISCONNECTED",
+                grace_seconds=GRACE_SECONDS,
+            ),
+        )
+        player.timer = threading.Timer(
+            GRACE_SECONDS, self.grace_expired, args=(game, player)
+        )
+        player.timer.daemon = True
+        player.timer.start()
+
+    def grace_expired(self, game, player):
+        """Timer thread: the player did not come back in time."""
+        with self.lock:
+            if game.over or not player.away or player not in game.players:
+                return
+            log.info("PLAYER %s: grace period expired", player.alias)
+            player.gone = True
+            self.finish(
+                game, "FORFEIT", game.other(player), "OPPONENT_DISCONNECTED"
+            )
+        self.drop_failed(game)
+
+    def rejoin(self, game, new, alias):
+        """A new connection claims the seat of a player who dropped."""
+        old = next(
+            (p for p in game.players if p.away and p.alias == alias), None
+        )
+        if old is None:
+            self.error(
+                game,
+                new,
+                "GAME_FULL",
+                "The game is full and has no disconnected player "
+                f"named '{alias}'.",
+            )
+            new.gone = True
+            return
+        old.timer.cancel()
+        old.away, old.gone = False, True
+        new.alias, new.ships, new.fleet = old.alias, old.ships, old.fleet
+        new.guesses, new.stats = old.guesses, old.stats
+        new.shot_log = old.shot_log
+        game.players[game.players.index(old)] = new
+        log.info(
+            "PLAYER %s: TEMPORARILY_DISCONNECTED -> CONNECTED "
+            "(sending STATE_RESUME)",
+            alias,
+        )
+        for p in game.players:  # both clients get the current state
+            self.send(game, p, self.resume_message(game, p, alias))
+
+    def resume_message(self, game, player, rejoined):
+        """STATE_RESUME: everything a client needs to redraw the game."""
+        foe = game.other(player)
+        in_play = game.state in ("PLAYER_TURN", "PENDING_WIN")
+        return make_message(
+            "STATE_RESUME",
+            your_role=game.role(player),
+            opponent_id=foe.alias,
+            phase=game.state,
+            active_player=game.players[game.active].alias if in_play else None,
+            my_fleet=player.ships or [],
+            my_shots=player.shot_log,
+            opponent_shots=foe.shot_log,
+            stats={p.alias: p.stats for p in game.players},
+            reconnected_player=rejoined,
+        )
 
 
 def main():
