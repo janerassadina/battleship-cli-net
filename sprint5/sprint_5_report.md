@@ -28,7 +28,7 @@ Capture file: [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap)
 
 ![capture filtered on out-of-order](screenshots/out-of-order.png)
 
-> The capture contains 2 out-of-order segments (frames 42 and 312). In each case, Wireshark saw a segment arrive after a gap in the sequence numbers. Both frames come right after a retransmitted frame (40 and 310), which is consistent with packet loss on the impaired link: a segment was lost, later data arrived, and the missing data had to be resent.
+> The capture contains 2 out-of-order segments (frames 42 and 312). In both cases the server sent an ACK and its reply almost at the same time, but the ACK was captured first, so Wireshark flagged the reply as out of order. This is just two packets swapping places, which fits the 20 ms of jitter on the link. It happens right after a retransmitted request (frames 40 and 310). No data was missing, so no duplicate ACK was needed.
 
 ![capture filtered on duplicate_ack](screenshots/duplicate_ack.png)
 
@@ -112,7 +112,7 @@ All libraries are from the Python standard library.
 - **Network deployment:** the game works through the routed CML network using DNS names, and it stayed playable with 8% packet loss.
 
 **What could be improved**
-- **Rejoin security:** a returning player is identified only by their name, so anyone who knows the name or has the same name, could take over a disconnected seat during the 60 second hold. A random session token issued at the start of the game would fix this.
+- **Rejoin security:** a returning player is identified only by their name, so anyone who connects with the same name (whether they know it, guess it, or just happen to have the same name) could take over a disconnected seat during the 60 second hold. A random session token issued at the start of the game would fix this.
 - **One game at a time:** the server hosts a single game and then opens a new lobby. Supporting several games would need one game object per room.
 - **Roadblocks:** early on, text typed while waiting for the opponent was kept and used on the player's next turn. Fixing it required the keyboard reader thread and queue. Another challenge was handling many disconnect paths (quit, reset, failed send, timeout) consistently.
 - **Detecting silent drops:** the server only notices a lost connection when the OS reports it. A heartbeat message or TCP keepalive would detect a dead connection sooner.

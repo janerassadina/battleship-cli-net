@@ -70,6 +70,8 @@ if header_bytes:
 | ERROR | error_code (string), message (string) | 
 | DISCONNECT | player_id (string), reason (string) | 
 | GAME_OVER | outcome (string), winner (string or null), reason (string) | 
+| PLAYER_STATUS | Server -> Client | Tells a player their opponent lost connection and the game is on hold for 60 seconds. |
+| STATE_RESUME | Server -> Clients | Sends the full current game state to both players when a disconnected player rejoins. |
 
 Every message also has msg_type (string) and timestamp (int)
 
@@ -187,10 +189,12 @@ outcome is either WIN, DRAW, or FORFEIT. winner is null when outcome is DRAW. re
 | Case | How the server detects it | Server response |
 | ---- | ------------------------- | --------------- |
 | Graceful (app layer) | Receives a DISCONNECT message | Sends GAME_OVER (FORFEIT) to the opponent, closes the socket |
-| Graceful (TCP FIN) | recv() returns b"" (0 bytes = EOF) | same as above|
+| Graceful (TCP FIN) | recv() returns b"" (0 bytes = EOF) | Marks the player TEMPORARILY_DISCONNECTED, sends PLAYER_STATUS to the opponent, holds the game state for 60 seconds |
 | Abrupt (crash, RST, network drops) | Catches ConnectionResetError, BrokenPipeError, ConnectionAbortedError, or a TimeoutError | Same as above |
+| Player rejoins within 60 seconds | A new connection sends CONNECT with the same player_id | Attaches the new socket to the saved player, sends STATE_RESUME to both players, the game continues |
+| 60 seconds pass with no rejoin | Grace-period timer expires | Sends GAME_OVER with outcome = "FORFEIT" and reason = "OPPONENT_DISCONNECTED" to the opponent |
 
-- In every case, the opponent gets GAME_OVER with outcome = "FORFEIT" and reason = "OPPONENT_DISCONNECTED".
+- A DISCONNECT message (typing quit) forfeits immediately. For a lost connection, the opponent gets GAME_OVER with outcome = "FORFEIT" and reason = "OPPONENT_DISCONNECTED" only if the player has not rejoined after 60 seconds.
 - The receive loop must treat a 0-byte read (b"") as EOF and stop reading, otherwise recv() would keep returning
    b"" immediately and the loop spins at 100% CPU
 - Example of how the receiver handles both cases: 

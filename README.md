@@ -4,6 +4,8 @@ A two-player Battleship game played from the command line over TCP. A multithrea
 
 The project was built and tested on a Cisco Modeling Labs (CML) network with one router and three subnets, where the router acts as the default gateway, DHCP server and DNS server. It was also tested under link impairment (added delay, jitter and packet loss). If a player's connection drops, the server holds the game for 60 seconds so they can rejoin without losing anything.
 
+Video walkthrough: [sprint_5_video_walkthrough.mp4](sprint_5_video_walkthrough.mp4)
+
 ## Requirements
 
 - Python 3 (standard library only, nothing to install)
